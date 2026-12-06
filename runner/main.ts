@@ -219,6 +219,33 @@ async function findPr(repo: string, n: number, state: "open" | "merged" | "all")
   return prs[0] as { number: number; url: string; state: string } | undefined;
 }
 
+/** Geschlossene Issues ohne gemergten Factory-PR: nicht bei jedem Durchlauf erneut nachfragen. */
+const closedWithoutMerge = new Set<string>();
+
+/**
+ * PR gemergt → Fertig. Gilt für Issues im Review und für geschlossene Issues, deren letzter Lauf
+ * fehlgeschlagen ist, die ein Mensch aber über den Factory-PR zu Ende gebracht hat.
+ */
+export async function markMergedDone(cfg: Config, repo: string, open: Issue[]) {
+  const closedWith = async (stage: string): Promise<Issue[]> =>
+    JSON.parse(await gh(["issue", "list", "-R", repo, "--label", `factory:${stage}`, "--state", "closed",
+      "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
+  const closed = [...await closedWith("review"), ...await closedWith("failed")]
+    .filter((i) => !closedWithoutMerge.has(`${repo}#${i.number}`));
+  for (const issue of [...closed, ...open.filter((i) => stageOf(i) === "review")]) {
+    if (await findPr(repo, issue.number, "merged")) {
+      await setStage(repo, issue, "done");
+      await syncBoard(cfg, issue.url, "done");
+      rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
+      rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
+      rmSync(stateFile(cfg, repo, issue.number), { force: true });
+      log("job:done", { repo, issue: issue.number });
+    } else if (closed.includes(issue)) {
+      closedWithoutMerge.add(`${repo}#${issue.number}`);
+    }
+  }
+}
+
 // ---------- Board (GitHub Projects, optional) ----------
 // Spalten = Standardfeld "Status" des Boards. Zusatzfeld "Schritt" zeigt bei "In Arbeit" den genauen Schritt.
 
@@ -686,19 +713,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (legacy) await setStage(repo, issue, legacy);
   }
 
-  // Review abgeschlossen: PR gemergt → Fertig
-  const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
-    "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
-  for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
-    if (await findPr(repo, issue.number, "merged")) {
-      await setStage(repo, issue, "done");
-      await syncBoard(cfg, issue.url, "done");
-      rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
-      rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
-      rmSync(stateFile(cfg, repo, issue.number), { force: true });
-      log("job:done", { repo, issue: issue.number });
-    }
-  }
+  await markMergedDone(cfg, repo, issues);
 
   for (const issue of issues) {
     const status = stageOf(issue);

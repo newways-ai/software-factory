@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -145,11 +145,13 @@ test("factory-verify: grün nur, wenn alle Checks bestehen", () => {
 
 // ---------- Auswertung eines beendeten Laufs (GitHub und Docker simuliert) ----------
 
-import { finish } from "./main.ts";
+import { finish, markMergedDone } from "./main.ts";
 
 type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
 let headSha = "abc1234";
+/** Antwort eines simulierten gh-Aufrufs für einzelne Tests (undefined = Standardverhalten). */
+let ghReply: (cmd: string[]) => string | undefined = () => undefined;
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
@@ -158,6 +160,7 @@ let headSha = "abc1234";
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issue([]));
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).includes("/git/ref/heads/")) out = headSha + "\n";
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = "src/app/page.tsx\n";
+    if (cmd[0] === "gh") out = ghReply(cmd) ?? out;
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
       exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return 0; })(),
@@ -227,4 +230,37 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+// ---------- Fertig nach Merge ----------
+
+test("Gemergter Factory-PR setzt auch ein geschlossenes, fehlgeschlagenes Issue auf Fertig", async () => {
+  const config = cfg();
+  const labels = [{ name: "factory" }, { name: "factory:failed" }];
+  const merged = { ...issue([]), number: 7, labels: [...labels] };
+  const abandoned = { ...issue([]), number: 8, labels: [...labels] };
+  ghReply = (cmd) => {
+    if (cmd[1] === "issue" && cmd[2] === "list") return JSON.stringify(cmd.includes("factory:failed") ? [merged, abandoned] : []);
+    if (cmd[1] === "pr" && cmd[2] === "list") return JSON.stringify(cmd.includes("factory/7") ? [{ number: 1, url: "u", state: "MERGED" }] : []);
+    return undefined;
+  };
+  const dir = join(config.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  try {
+    calls.length = 0;
+    await markMergedDone(config, "a/b", []);
+    const edits = calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit");
+    assert.equal(edits.length, 1);
+    assert.equal(edits[0].cmd[3], "7");
+    assert.ok(edits[0].cmd.includes("factory:done"));
+    assert.ok(edits[0].cmd.includes("factory:failed")); // altes Label wird entfernt
+    assert.ok(!existsSync(dir));
+
+    // Nächster Durchlauf: #8 hat keinen gemergten PR und wird nicht erneut abgefragt
+    calls.length = 0;
+    await markMergedDone(config, "a/b", []);
+    assert.ok(!calls.some((x) => x.cmd[1] === "pr" && x.cmd.includes("factory/8")));
+  } finally {
+    ghReply = () => undefined;
+  }
 });

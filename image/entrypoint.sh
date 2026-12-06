@@ -56,6 +56,10 @@ MODE="${MODE:-new}"
 PLAYBOOK="/factory/workflows/$WORKFLOW/playbook.md"
 [ -f "$PLAYBOOK" ] || PLAYBOOK=/factory/playbook.md
 
+# Keine Hintergrund-Tasks: Mit -p endet der Aufruf, sobald der Agent antwortet. Sub-Agents oder Befehle,
+# die dann noch im Hintergrund laufen, würden abgebrochen. So wartet Claude Code auf jedes Ergebnis.
+export CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1
+
 # Ein Claude-Code-Aufruf. Alle Aufrufe eines Laufs landen hintereinander in /work/claude.jsonl.
 run_claude() {
   claude -p "$1" \
@@ -72,6 +76,16 @@ reported_end() {
   local st; st=$(jq -r '.status // empty' /work/status.json 2>/dev/null || true)
   case "$st" in question|failed|rejected|approved|accepting|review) return 0 ;; esac
   return 1
+}
+
+# Liegt auf dem Branch etwas, das der Abschluss prüfen kann? Commits gegenüber dem Standard-Branch
+# (lokal oder gepusht) oder geänderte, noch nicht committete Dateien im Repo-Ordner.
+has_work() {
+  git fetch --quiet origin 2>/dev/null || true
+  local base="origin/$DEFAULT_BRANCH" n=0 r=0
+  n=$(git rev-list --count "$base..HEAD" 2>/dev/null || echo 0)
+  if git rev-parse --verify -q "origin/$BRANCH" >/dev/null; then r=$(git rev-list --count "$base..origin/$BRANCH" 2>/dev/null || echo 0); fi
+  [ "${n:-0}" -gt 0 ] || [ "${r:-0}" -gt 0 ] || ! git diff --quiet HEAD 2>/dev/null
 }
 
 # Anweisungen eines Schritts mit den Werten dieses Laufs
@@ -111,6 +125,11 @@ $(cat /work/prompt.md)"; CODE=$?
 $(step_text implement)
 
 $(cat /work/prompt.md)"; CODE=$?
+  fi
+  # Ohne Umsetzung gibt es nichts abzuschließen: nicht den Abschluss-Schritt starten, sondern klar melden
+  if [ $CODE -eq 0 ] && ! reported_end && ! has_work; then
+    log "Umsetzung ohne Ergebnis: keine Commits auf $BRANCH gegenüber $DEFAULT_BRANCH"
+    factory-report failed "Die Umsetzung hat auf $BRANCH nichts hinterlassen (keine Commits gegenüber $DEFAULT_BRANCH). Der Abschluss-Schritt wurde deshalb nicht gestartet. Mit einem Kommentar im Issue startet ein neuer Versuch." >/dev/null || true
   fi
   if [ $CODE -eq 0 ] && ! reported_end; then
     log "Schritt 3: Abschluss"
